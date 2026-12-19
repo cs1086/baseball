@@ -172,7 +172,7 @@ function ground(group,outline) {
       ctx.font='italic 1000 2.05px Arial, sans-serif'
       ctx.textAlign='center'
       ctx.fillStyle='rgba(255,255,240,.83)'
-      ctx.fillText('SUNPORT',0,0)
+      ctx.fillText('MAO GE',0,0)
       ctx.fillRect(-4.8,.28,9.6,.12)
       ctx.restore()
     }
@@ -267,7 +267,7 @@ function pennant(m,x,y,z,color) {
 
 function stands(group,outline,rand) {
   const boards=[
-    ['HARBOR','#1059ab','#eaf4ff'],['SUNPORT','#fff3cc','#113550'],['SOLAR','#e95428','#fff3ca'],
+    ['HARBOR','#1059ab','#eaf4ff'],['MAO GE','#fff3cc','#113550'],['SOLAR','#e95428','#fff3ca'],
     ['PACIFIC','#077d83','#fdffff'],['100 M','#124059','#ffdd79']
   ].map(([title,bg,fg])=>texture(512,128,c=>{
     c.fillStyle=bg
