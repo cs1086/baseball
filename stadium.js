@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { texture, fieldMap, plateMap, fieldMaterial, crowdAtlas, adAtlas, boardDisplay } from './venue.js'
 
 const { PI, sin, cos, hypot, sqrt } = Math
 const POLE = 100 / sqrt(2)
@@ -29,6 +30,10 @@ class Scenery {
       this.xyz.push(this.x + x*this.c - z*this.s, y, this.z + x*this.s + z*this.c)
       this.rgb.push(r,g,blue)
     }
+  }
+  // Rail faces, mullions and distant lit windows are only seen from the field.
+  panel(x,y,z,w,h,color) {
+    this.face(color,[x-w/2,y-h/2,z],[x+w/2,y-h/2,z],[x+w/2,y+h/2,z],[x-w/2,y+h/2,z])
   }
   box(x,y,z,w,h,l,color) {
     const x0=x-w/2, x1=x+w/2, y0=y-h/2, y1=y+h/2, z0=z-l/2, z1=z+l/2
@@ -67,18 +72,39 @@ class Scenery {
     mesh.receiveShadow=mesh.castShadow=shadows
     group.add(mesh)
     this.xyz.length=this.rgb.length=0
+    return mesh
   }
 }
 
-function texture(w,h,paint) {
-  const canvas=document.createElement('canvas')
-  canvas.width=w
-  canvas.height=h
-  paint(canvas.getContext('2d'))
-  const map=new THREE.CanvasTexture(canvas)
-  map.colorSpace=THREE.SRGBColorSpace
-  map.anisotropy=8
-  return map
+// Textured quads use a single indexed draw per atlas. The spectator
+// sections have thousands of silhouettes, but no per-seat draw overhead.
+class Cards extends Scenery {
+  uv = []
+  indices = []
+  place(x,y,z,width,height,index,columnCount,rowCount,shade=1,lean=0) {
+    const i=this.xyz.length/3
+    const u=index%columnCount, v=rowCount-1-Math.floor(index/columnCount)
+    for(const [du,dv] of [[0,0],[1,0],[1,1],[0,1]]){
+      const a=x+(du-.5)*width, b=z+lean*(1-dv)
+      this.xyz.push(this.x+a*this.c-b*this.s,y+height*dv,this.z+a*this.s+b*this.c)
+      const l = dv ? shade : shade*.79
+      this.rgb.push(l,l,l)
+      this.uv.push((u+.009+.982*du)/columnCount,(v+.009+.982*dv)/rowCount)
+    }
+    this.indices.push(i,i+1,i+2,i,i+2,i+3)
+  }
+  batch(parent,name,map,alphaTest=0) {
+    const g=new THREE.BufferGeometry()
+    g.setIndex(this.indices)
+    g.setAttribute('position',new THREE.Float32BufferAttribute(this.xyz,3))
+    g.setAttribute('color',new THREE.Float32BufferAttribute(this.rgb,3))
+    g.setAttribute('uv',new THREE.Float32BufferAttribute(this.uv,2))
+    const mat=new THREE.MeshBasicMaterial({map,vertexColors:true,alphaTest,side:THREE.DoubleSide})
+    const model=new THREE.Mesh(g,mat)
+    model.name=name
+    parent.add(model)
+    return mat
+  }
 }
 
 function boundary() {
@@ -91,139 +117,78 @@ function boundary() {
   return path
 }
 
-function ground(group,outline) {
-  const size=2048
-  const map=texture(size,size,ctx=>{
-    ctx.scale(size/160,size/160)
-    ctx.translate(80,110)
-    ctx.beginPath()
-    for(const [x,z] of outline) ctx.lineTo(x,z)
-    ctx.closePath()
-    ctx.lineJoin='round'
-    const grass=ctx.createLinearGradient(0,-100,0,10)
-    grass.addColorStop(0,'#349b59')
-    grass.addColorStop(.55,'#40b762')
-    grass.addColorStop(1,'#46b864')
-    ctx.fillStyle=grass
-    ctx.fill()
-    ctx.save()
-    ctx.clip()
-    for (const flip of [-1,1]) {
-      ctx.save()
-      ctx.translate(0,-19.4)
-      ctx.rotate(PI/4*flip)
-      for(let i=-12;i<12;i++) {
-        ctx.fillStyle=i%2 ? 'rgba(1,84,53,.09)' : 'rgba(213,255,152,.083)'
-        ctx.fillRect(i*9.14-4.57,-130,9.14,260)
-      }
-      ctx.restore()
+function ground(group,outline,rand) {
+  const loader = new THREE.TextureLoader()
+  // Keep the painted field usable until all four asynchronous textures arrive.
+  const detail = { value: 0 }
+  let loaded = 0
+  const tile = (file,color=false)=>{
+    const map=loader.load(new URL('./venue/'+file+'.webp',import.meta.url).href,()=>{
+      if (++loaded===4) detail.value=1
+    })
+    map.wrapS=map.wrapT=THREE.RepeatWrapping
+    map.anisotropy=4
+    if(color)map.colorSpace=THREE.SRGBColorSpace
+    return map
+  }
+  const tiles={detail,grass:tile('grass',true),clay:tile('clay',true),grassNR:tile('grass-nr'),clayNR:tile('clay-nr')}
+  function patch(name,geometry,map,span,center,height) {
+    const material=fieldMaterial(map,span,new THREE.Vector2(0,center-30),tiles)
+    if (height) Object.assign(material,{polygonOffset:true,polygonOffsetFactor:-1,polygonOffsetUnits:-2})
+    const ground = new THREE.Mesh(geometry,material)
+    ground.name = name
+    ground.rotation.x = -PI/2
+    ground.position.set(0,height,-center)
+    ground.receiveShadow = true
+    group.add(ground)
+  }
+  patch('Diamond',new THREE.PlaneGeometry(160,160),fieldMap(outline,rand),160,30,0)
+  patch('Batter boxes',new THREE.CircleGeometry(4,80),plateMap(rand),8,0,.004)
+  const hill = new THREE.RingGeometry(0,2.84,64,6)
+  const v = hill.attributes.position
+  for(let i=0;i<v.count;i++) {
+    const r=hypot(v.getX(i),v.getY(i))
+    v.setZ(i,.188*Math.min(1,(2.84-r)/1.52))
+  }
+  hill.computeVertexNormals()
+  const mound = texture(256,256,c=>{
+    c.fillStyle='#b67451'
+    c.fillRect(0,0,256,256)
+    for (let k=0;k<350;k++) {
+      c.fillStyle = k%2 ? '#672e1829' : '#dcb5912c'
+      c.beginPath()
+      c.ellipse(128+(rand()-.5)*53,136+(rand()-.3)*66,9*rand(),2*rand(),rand()*1.1,0,2*PI)
+      c.fill()
     }
-    ctx.restore()
-    // Warning track, with a narrow dark edge beneath the padded wall.
-    ctx.strokeStyle='#b8683c'
-    ctx.lineWidth=7.6
-    ctx.stroke()
-    ctx.strokeStyle='#8e4935'
-    ctx.lineWidth=.9
-    ctx.stroke()
-
-    function circle(x,z,r,fill) {
-      ctx.fillStyle=fill
-      ctx.beginPath()
-      ctx.arc(x,z,r,0,2*PI)
-      ctx.fill()
-    }
-    const dirt=ctx.createLinearGradient(0,0,0,-47)
-    dirt.addColorStop(0,'#e18c54')
-    dirt.addColorStop(.55,'#d37547')
-    dirt.addColorStop(1,'#d97e4b')
-    ctx.beginPath()
-    ctx.moveTo(0,0)
-    ctx.lineTo(-19.4,-19.4)
-    ctx.moveTo(0,0)
-    ctx.lineTo(19.4,-19.4)
-    ctx.lineWidth=3.05
-    ctx.strokeStyle=dirt
-    ctx.stroke()
-    ctx.beginPath()
-    ctx.moveTo(-19.4,-19.4)
-    ctx.arc(0,-18.44,28.8,-PI+.247,-.247)
-    ctx.lineTo(19.4,-19.4)
-    ctx.lineTo(0,-38.8)
-    ctx.closePath()
-    ctx.fillStyle=dirt
-    ctx.fill()
-    ctx.save()
-    ctx.translate(0,-19.4)
-    ctx.rotate(PI/4)
-    ctx.strokeStyle=dirt
-    ctx.lineWidth=3
-    ctx.strokeRect(-13.72,-13.72,27.44,27.44)
-    ctx.restore()
-    for(const x of [-19.4,19.4]) circle(x,-19.4,4.1,dirt)
-    circle(0,-38.8,3.15,dirt)
-    circle(0,-18.44,2.83,dirt)
-    circle(0,0,4.15,dirt)
-    for(const side of [-1,1]) {
-      circle(side*8.5,3,1.56,dirt)
-      ctx.save()
-      ctx.translate(side*22,-8)
-      ctx.rotate(-side*PI/4)
-      ctx.font='italic 1000 2.05px Arial, sans-serif'
-      ctx.textAlign='center'
-      ctx.fillStyle='rgba(255,255,240,.83)'
-      ctx.fillText('MAO GE',0,0)
-      ctx.fillRect(-4.8,.28,9.6,.12)
-      ctx.restore()
-    }
-    // Subtle granular variation. Keep the chalk separate for sharp oblique angles.
-    const pixels=ctx.getImageData(0,0,size,size)
-    let seed=731
-    for(let i=0;i<pixels.data.length;i+=4) {
-      if(!pixels.data[i+3]) continue
-      seed=(Math.imul(seed,1664525)+1013904223)>>>0
-      const noise=((seed>>>24)-127)*.056
-      for(let j=0;j<3;j++) pixels.data[i+j]+=noise
-    }
-    ctx.putImageData(pixels,0,0)
   })
-  const turf=new THREE.Mesh(new THREE.PlaneGeometry(160,160),new THREE.MeshLambertMaterial({map,alphaTest:.4}))
-  turf.rotation.x=-PI/2
-  turf.position.z=-30
-  turf.name='Diamond'
-  turf.receiveShadow=true
-  group.add(turf)
+  patch('Pitching mound',hill,mound,5.68,18.44,.004)
 
-  const m=new Scenery()
-  m.post(0,.004,-18.44,2.75,.164,0xd67b48,1.14,32)
-  m.box(0,.184,-18.44,.62,.033,.16,0xfffaf0)
-  const white=0xfffdf2
+  const chalk=new Scenery(), white=0xfff8e2
+  chalk.box(0,.201,-18.44,.61,.022,.152,white)
   for(const side of [-1,1]) {
-    m.frame(0,0,-side*PI/4)
-    m.box(50*side,.009,0,100,.012,.12,white)
-    m.box(side*33,.009,3,6,.012,.11,white)
-    for (const end of [30,36]) m.box(side*end,.009,3.53,.11,.012,1.15,white)
-    m.frame()
-    const x=side*.86
-    for(const s of [-1,1]) {
-      m.box(x+.61*s,.01,0,.076,.014,1.9,white)
-      m.box(x,.01,s*.915,1.22,.014,.076,white)
-    }
-    for(let i=0;i<36;i++) {
-      const t=i*PI/18
-      m.frame(side*8.5+1.27*sin(t),3-1.27*cos(t),t)
-      m.box(0,.01,0,.233,.012,.09,white)
+    chalk.frame(0,0,-side*PI/4)
+    chalk.box(52*side,.009,0,96,.011,.117,white)
+    chalk.box(side*33,.009,3,6,.012,.105,white)
+    for (const end of [30,36]) chalk.box(side*end,.009,3.53,.11,.012,1.15,white)
+    chalk.frame()
+    for(let i=0;i<40;i++) {
+      const t=i*PI/20
+      chalk.frame(side*8.5+1.27*sin(t),3-1.27*cos(t),t)
+      chalk.box(0,.01,0,.209,.012,.084,white)
     }
   }
-  m.frame()
-  m.face(white,[-.235,.025,-.21],[-.235,.025,.045],[.235,.025,.045],[.235,.025,-.21])
-  m.face(white,[-.235,.025,.045],[0,.025,.28],[.235,.025,.045])
+  chalk.frame()
+  for (const [half,y,color] of [[.242,.015,0x463728],[.224,.024,0xeae0ce],[.209,.025,0xfff8e2]]){
+    chalk.face(color,[-half,y,-half],[-half,y,0],[half,y,0],[half,y,-half])
+    chalk.face(color,[-half,y,0],[0,y,half],[half,y,0])
+  }
   for(const [x,z] of [[19.4,-19.4],[-19.4,-19.4],[0,-38.8]]) {
-    m.frame(x,z,PI/4)
-    m.box(0,.046,0,.54,.092,.54,white)
-    m.box(0,.092,0,.492,.03,.492,white)
+    chalk.frame(x,z,PI/4)
+    chalk.box(0,.041,0,.536,.082,.536,0xd3b599)
+    chalk.box(0,.086,0,.523,.027,.523,0xe3d4ba)
+    chalk.box(0,.098,0,.49,.024,.49,white)
   }
-  m.finish(group,'Chalk and bases',true)
+  chalk.finish(group,'Chalk and bases',true)
 }
 
 function sign(group,map,w,h,x,y,z,angle=0) {
@@ -235,28 +200,6 @@ function sign(group,map,w,h,x,y,z,angle=0) {
   return mesh
 }
 
-function fan(m,x,y,z,shirt,rand) {
-  const skin=[0xe89663,0xf4ae7f,0xc3744b,0xffc790][Math.floor(rand()*4)]
-  const cap=rand()<.55 ? 0x262a40 : [BLUE,ORANGE,GOLD,CREAM][Math.floor(rand()*4)]
-  const h=.39+rand()*.17
-  const a=[x-.23,y,z+.13], b=[x+.23,y,z+.13], c=[x+.19,y+h,z+.08], d=[x-.19,y+h,z+.08]
-  const e=[x,y+h,z-.16]
-  m.face(shirt,a,b,c,d)
-  m.face(shirt,b,e,c)
-  m.face(shirt,d,e,a)
-  m.face(shirt,d,c,e)
-  const p=[x-.133,y+h,z+.09], q=[x+.133,y+h,z+.09]
-  const r=[x+.14,y+h+.225,z+.09], s=[x-.14,y+h+.225,z+.09], t=[x,y+h+.225,z-.15]
-  m.face(skin,p,q,r,s)
-  m.face(skin,q,t,r)
-  m.face(skin,s,t,p)
-  m.face(cap,s,r,t)
-  m.face(cap,s,[x,y+h+.31,z+.04],r)
-  if(rand()<.09) {
-    m.face(skin,c,[x+.36,y+h+.36,z+.1],[x+.46,y+h+.35,z+.1],[x+.23,y+h-.08,z+.1])
-  }
-}
-
 function pennant(m,x,y,z,color) {
   m.box(x,y+2,z,.075,4,.075,0xf3eee8)
   const a=[x,y+4,z], b=[x,y+2.78,z], c=[x+1.25,y+2.7,z+.24], d=[x+1.25,y+3.92,z+.24]
@@ -265,228 +208,326 @@ function pennant(m,x,y,z,color) {
   m.face(CREAM,a,b,[x+.35,y+2.76,z+.077],[x+.35,y+3.99,z+.077])
 }
 
-function stands(group,outline,rand) {
-  const boards=[
-    ['HARBOR','#1059ab','#eaf4ff'],['MAO GE','#fff3cc','#113550'],['SOLAR','#e95428','#fff3ca'],
-    ['PACIFIC','#077d83','#fdffff'],['100 M','#124059','#ffdd79']
-  ].map(([title,bg,fg])=>texture(512,128,c=>{
-    c.fillStyle=bg
-    c.fillRect(0,0,512,128)
-    c.font='italic 1000 83px Arial, sans-serif'
-    c.textAlign='center'
-    c.fillStyle=fg
-    c.fillText(title,256,95,448)
-  }))
-  const m=new Scenery(), crowd=new Scenery()
-  const n=outline.length
-  const angles=outline.map(([x,z],i)=>{
-    const [x2,z2]=outline[(i+1)%n]
-    return Math.atan2(z2-z,x2-x)
+function stands(group,outline,rand,lights) {
+  const m = new Scenery(), crowd = new Cards(), ads = new Cards()
+  const lamps = new Scenery(), shade = new Scenery()
+  const n = outline.length
+  const angles = outline.map(([x,z],i)=>{
+    const [u,v]=outline[(i+1)%n]
+    return Math.atan2(v-z,u-x)
   })
   for(let i=0;i<n;i++) {
-    const [x0,z0]=outline[i], [x1,z1]=outline[(i+1)%n]
+    const [x0,z0] = outline[i], [x1,z1] = outline[(i+1)%n]
     const x=(x0+x1)/2, z=(z0+z1)/2, len=hypot(x1-x0,z1-z0)
     const angle=angles[i], arc=i<16, back=i>=18 && i<=20
-    m.frame(x,z,angle)
-    crowd.frame(x,z,angle)
-    // Intersect adjacent seating banks on the angle bisectors.
+    const center = i===7 || i===8
+    const second = !arc || i<4 || i>11
+    for (const part of [m,lamps,crowd,ads,shade]) part.frame(x,z,angle)
     const L=Math.tan((angle-angles[(i+n-1)%n])*.5)
     const R=Math.tan((angles[(i+1)%n]-angle)*.5)
     const left=d=>-len/2-L*d, right=d=>len/2+R*d
-    const wall=arc ? 3.45 : 2.35
-    const rows=arc ? 7 : back ? 10 : 14
-    const bays=Math.round(len/10)
-    const tier=(depth,y1,y2,shade)=>{
-      const a=left(depth), b=right(depth)
-      m.face(shade,[a,y1,-depth],[b,y1,-depth],[b,y2,-depth],[a,y2,-depth])
+    const wall=arc ? 3.42 : 2.28
+    const bays=Math.max(1,Math.round(len/12))
+    // Loft the decks along the angle bisectors to keep stair treads
+    // continuous even at the steep corners near each foul pole.
+    function span(mesh, d1,y1, d2,y2, color) {
+      mesh.face(color,[left(d1),y1,-d1],[right(d1),y1,-d1],
+        [right(d2),y2,-d2],[left(d2),y2,-d2])
     }
-    const step=(depth,back,y,shade)=>{
-      m.face(shade,[left(depth),y,-depth],[right(depth),y,-depth],[right(back),y,-back],[left(back),y,-back])
+    function rail(d,y) {
+      const a=left(d), b=right(d)
+      for (const h of [.18,.56,.92]) m.panel((a+b)/2,y+h,-d+.03,b-a,.057,0x778d92)
+      for(let u=a;u<b;u+=1.94)m.panel(u,y+.46,-d+.03,.065,1,0x536676)
     }
-    tier(0,-.15,wall,0x104960)
-    tier(-.04,0,.24,0x103346)
-    for(let j=0;j<len/2.6;j++) m.box(-len/2+j*2.6,wall/2,.022,.038,wall,.05,0x0b3549)
-    m.box(0,wall,-.11,len+.24,.17,.35,arc?GOLD:0xcce6e2)
-    step(0,1,wall-.2,0x28495d)
-    for(let k=0;k<bays;k++) {
-      const bx=(k+.5)*len/bays-len/2
-      if((arc || back || k%2===0) && (i!==7 && i!==8)) {
-        const map=boards[(i===0||i===15)?4:(i+k)%4]
-        const w=Math.min(len/bays*.81,wall*2.85)
-        sign(group,map,w,w/4,x+bx*cos(angle)-.06*sin(angle),wall*.54,z+bx*sin(angle)+.06*cos(angle),angle)
+    span(m,0,-.23,0,wall,0x184254)
+    span(m,-.045,0,-.045,.24,0x102836)
+    const pads = Math.floor(len/1.64)
+    for(let j=0;j<pads;j++) {
+      const px = (j+.5)*len/pads-len/2
+      shade.panel(px,wall/2,.046,len/pads-.019,wall,j%2?0x184356:0x184255)
+      shade.panel(px+len/pads*.5,wall/2,.066,.026,wall,0x0d283a)
+    }
+    m.box(0,wall,-.11,len+.12,.135,.35,arc?0xe2ac39:0x84979c)
+    span(m,0,wall-.13,1.1,wall-.13,0x1e333e)
+    if (center) {
+      span(m,.3,wall,.3,8.9,0x172f35)
+      span(m,.3,8.9,9.4,9.08,0x22313c)
+      for(let j=0;j<8;j++) shade.panel(left(.3)+j*1.24,6,-.27,.036,5.58,0x1a3339)
+      continue
+    }
+    const bs = Math.max(1,Math.round(len/10))
+    const adIndices = [5,1,0,3,4,2,7,0,0,1,6,0,4,7,2,5]
+    for(let k=0;k<bs;k++) {
+      const bx=(k+.5)*len/bs-len/2
+      const sponsor = arc ? adIndices[i] : [1,0,2,3,4,7][(i+k+1)%6]
+      if (i !== 19 && (arc || back || k%3!==0)) {
+        const w=Math.min(len/bs*.862,wall*2.68)
+        shade.panel(bx,wall*.52,.142,w+.155,w*.25+.155,0x0f2733)
+        ads.place(bx,wall*.52-w/8,.188,w,w/4,sponsor,2,4)
       }
     }
-    const shade = x>0 ? 0x1d85b6 : 0x257c9e
-    const crowdColors=[0x1c97c3,0xaed8dc,0xffe170,0x3b4a70,0xf16546,0xfff9e0,0xfff9e0,0x9fe3d7]
-    const rise=.43, run=.88
-    for(let j=0;j<rows;j++) {
-      const d=1+j*run, y=wall+.24+rise*j
-      const a=left(d), b=right(d), width=(b-a)/bays
-      tier(d,y-rise-.02,y,shade)
-      step(d,d+run,y,0x144561)
-      for(let k=0;k<bays;k++) {
-        const l=a+k*width
-        m.box(l+.53,y-.19,-d-.32,1.02,.43,.8,0xc4c8bc)
-        const seats=Math.floor((width-1.18)/.74)
-        for(let s=0;s<seats;s++) {
-          const px=l+1.12+(s+.5)*(width-1.2)/seats
-          const brand=x>0?ORANGE:BLUE
-          if(rand()<.68) {
-            const shirt=rand()<.3?brand:crowdColors[Math.floor(rand()*crowdColors.length)]
-            fan(crowd,px,y,-d-.35,shirt,rand)
-          } else {
-            crowd.face(shade,[px-.27,y,-d-.6],[px+.27,y,-d-.6],[px+.27,y+.44,-d-.66],[px-.27,y+.44,-d-.66])
+
+    function bank(d0, level, rows, rise, run, upper) {
+      const blocks = bays
+      const across = index => index/blocks
+      for(let row=0; row<rows; row++) {
+        const d = d0 + row*run, h = level + row*rise
+        const a=left(d), b=right(d), section=(b-a)/blocks
+        span(shade,d,h-rise-.026,d,h,upper?0x203543:0x163444)
+        span(shade,d,h,d+run,h,0x132935)
+        for(let k=0;k<blocks;k++) {
+          const start = a+across(k)*(b-a)
+          const gate = upper && row<5 && (k+i)%2===0
+          if (gate) {
+            shade.box(start+1.35,h+.29,-d-.39,2.68,.6,.82,0x12232d)
+            if (row===4) lamps.panel(start+1.35,h+.67,-d,1.22,.09,0x89c9ae)
+          }
+          const lx=gate ? start+2.12 : start+.29
+          // Alternate low steps with a dark riser and a white stair edge.
+          const stepY = h+.021
+          const a1=[lx-.45,stepY,-d+.012], b1=[lx+.45,stepY,-d+.012]
+          const a2=[lx-.45,stepY,-d-run], b2=[lx+.45,stepY,-d-run]
+          shade.face(0x8d9493,a1,b1,b2,a2)
+          shade.face(0x596c73,[lx-.45,h-rise,-d],[lx+.45,h-rise,-d],b1,a1)
+          if(row%2===0) {
+            const next = lx + 2*run*(across(k)*R-(1-across(k))*L)
+            shade.face(0xaab5ad,[lx,h+.61,-d],[next,h+.61+2*rise,-d-2*run],
+              [next,h+.66+2*rise,-d-2*run],[lx,h+.66,-d])
+            shade.panel(lx,h+.315,-d,.046,.63,0x7c8582)
+          }
+          const avail=section-(gate?3.04:1.16)
+          const seats=Math.floor(avail/.595)
+          for(let s=0;s<seats;s++) {
+            const px = start+section-.27-(s+.5)*avail/seats
+            const tone = (upper ? .71 : .8)*(row>rows-5 && !arc ? .73 : 1)*(.73+rand()*.45)
+            const bank = x>0?2:0
+            const col = rand()<.25 ? bank+Math.floor(rand()*2) : Math.floor(rand()*8)
+            const choice = Math.floor(rand()*8)*8+col
+            const height = 1.37+rand()*.24+.065*sin(px)
+            crowd.place(px,h-.05,-d-.52,1.185,height,choice,8,8,tone,.45)
           }
         }
       }
+      const end=d0+rows*run, top=level+rows*rise
+      span(m,end,upper?level-2:-1,end,top+.39,0x354957)
+      span(m,end-.1,top+.43,end+1.19,top+.43,0xabb2aa)
+      rail(end+.7,top+.41)
+      return {end,top}
     }
-    const d=1+run*rows, height=wall+rise*rows
-    tier(d,-1.4,height+.55,0x27435a)
-    const mid=(left(d)+right(d))/2
-    const w=right(d)-left(d)
-    m.box(mid,height+.55,-d,w+.08,.14,.45,CREAM)
-    if(!arc) {
-      m.box(mid,height-.14,-d-.05,w,.52,.28,0x278c9e)
-      m.box(mid,height-1.23,-d-.05,w,.14,.28,CREAM)
-      for(let k=0;k<bays;k++) {
-        const bx=left(d)+(k+.5)*w/bays
-        m.box(bx,height*.5-.61,-d-.36,.52,height,.68,0xe3daba)
+    span(m,.76,wall,.76,wall+.42,0x142e3c)
+    rail(.35,wall-.13)
+    const { end,top } = bank(1,wall+.36,arc?11:14,.405,.815,false)
+    if (!second) {
+      if (i===4) pennant(m,(left(end)+right(end))/2,top+.42,-end,i%4?ORANGE:BLUE)
+      continue
+    }
+    // Glazed press and hospitality suites at the back of the lower bowl.
+    const glass = end+1.14
+    span(m,glass,top-.46,glass,top+3.62,0x263c47)
+    span(m,glass-.1,top+.63,glass-.1,top+2.8,0x315064)
+    const panes = Math.ceil((right(glass)-left(glass))/2.1)
+    const pane = (right(glass)-left(glass))/panes
+    for(let j=0;j<panes;j++) {
+      const bx=left(glass)+(j+.5)*pane
+      shade.panel(bx,top+1.73,-glass+.168,pane-.08,2.09,j%3?0x2a424d:0x374e5c)
+      shade.panel(bx,top+1.78,-glass+.223,pane-.09,.055,0x55646b)
+      if (rand()<.67) lamps.panel(bx,top+2.57,-glass+.226,pane*.76,.095,0xffd6a1)
+      if (j%3===0) m.box(bx-.5*pane,top+1.64,-glass+.15,.22,3.32,.41,0x879499)
+    }
+    const d=glass-2.67, h=top+3.85
+    span(m,d,h-.49,glass,h-.49,0x4b5559)
+    span(m,d,h-.43,d,h+.9,0xabb6b5)
+    span(m,d-.06,h-.23,d-.06,h+.69,i%2===0?0x234c69:0x214759)
+    span(lamps,d-.096,h-.175,d-.096,h-.115,0x73cbc7)
+    span(m,d+.1,h+.92,d+1.4,h+.92,0xbcc4c0)
+    rail(d+.22,h+.9)
+    const upper=bank(d+1.37,h+1.25,arc?7:11,.46,.782,true)
+    if (arc) continue
+
+    // Wing roofs cantilever over the upper tier. Keep the centre field
+    // horizon open to the harbor and the lighthouse.
+    const depth=upper.end+.81, height=upper.top+4.18
+    const lip=d+3.3
+    span(m,lip,height,depth,height-.48,0x637484)
+    span(m,lip,height+.36,depth,height-.08,0x1d3542)
+    const panels=Math.ceil((right(depth)-left(depth))/.77)
+    const panelPoint=(k,d)=>left(d)+(right(d)-left(d))*k/panels
+    for (let k=0;k<panels;k++) {
+      const a=panelPoint(k,lip), b=panelPoint(k,depth)
+      const w1=panelPoint(k+.89,lip)-a, w2=panelPoint(k+.89,depth)-b
+      shade.face(k%3===0?0x334c5b:0x2d4656,
+        [a,height+.425,-lip],[a+w1,height+.425,-lip],
+        [b+w2,height-.005,-depth],[b,height-.005,-depth])
+      if(k%6===0){
+        m.face(0x59717d,[a,height+.53,-lip],[a+.117,height+.53,-lip],
+          [b+.117,height+.092,-depth],[b,height+.092,-depth])
       }
     }
-    if(!arc && !back) {
-      // Shaded upper promenade along the baselines.
-      for(let k=0;k<bays;k++) {
-        const bx=left(d)+(k+.5)*w/bays
-        m.box(bx,height+1.56,-d,.23,3.1,.23,0xe9dfbf)
-        m.box(bx,height+3,-d+2.1,w/bays-.15,.27,5.4,k%2?0x78cacf:0xb0e1db)
-        m.box(bx,height+2.8,-d+4.79,w/bays-.15,.45,.16,CREAM)
-      }
+    for(let j=0;j<4;j++){
+      const t=j/3, dist=lip+(depth-lip)*t
+      m.box((left(dist)+right(dist))/2,height+.485-.43*t,-dist,right(dist)-left(dist),.088,.13,0x1f3747)
     }
-    if(arc && i%2===0 && Math.abs(x)>16) pennant(m,mid,height+.62,-d,i%4?ORANGE:BLUE)
+    span(m,lip,height,lip,height+.36,0x86989e)
+    span(lamps,lip-.085,height+.065,lip-.085,height+.15,0xaccde0)
+    for(let k=0;k<=bays*2;k++) {
+      const f=k/(bays*2)
+      const post=left(depth)+(right(depth)-left(depth))*f
+      const tip=left(lip)+(right(lip)-left(lip))*f
+      m.box(post,upper.top+1.59,-depth,.22,4.2,.32,0x697780)
+      m.face(0x576a78,[post,height-1.64,-depth],[tip,height-.19,-lip],
+        [tip,height+.125,-lip],[post,height-.3,-depth])
+      m.face(0x74858c,[post,height+1.39,-depth],[tip,height+.29,-lip],
+        [tip,height+.33,-lip],[post,height+1.51,-depth])
+      m.box(post,height+.39,-depth,.18,2.28,.204,0xa9b2b4)
+    }
   }
   m.frame()
-  sign(group,boards[4],8,2,0,1.72,-99.65)
   for(const side of [-1,1]) {
-    m.post(POLE*side,0,-POLE,.18,20,GOLD)
+    m.post(POLE*side,0,-POLE,.143,22,0xf4c341)
     m.frame(POLE*side,-POLE,side*PI/4)
-    m.box(-side*.91,11.6,0,.09,16.5,.08,GOLD)
-    for(let y=4;y<=19.9;y+=.68) m.box(-side*.46,y,0,.9,.06,.06,GOLD)
+    m.box(-side*.85,12.67,0,.081,18.6,.08,GOLD)
+    for(let y=4;y<=21.98;y+=.47) m.panel(-side*.46,y,0,.9,.047,0xe6ab26)
     m.frame()
   }
-  m.finish(group,'Grandstands',true)
-  crowd.finish(group,'Crowd')
+  m.finish(group,'Grandstand structure',true)
+  shade.finish(group,'Stadium seats and press suites')
+  lights.crowd = crowd.batch(group,'Sunport crowd',crowdAtlas(rand),.34)
+  lights.ads = ads.batch(group,'Padded wall sponsors',adAtlas())
+  lights.trim = lamps.finish(group,'Concourse lighting',false,true).material
 }
 
-function floodlights(m,lamps,x,z) {
+function floodlights(m,lamps,glows,x,z) {
   const angle=Math.atan2(x,-28-z)
-  for(const part of [m,lamps]) part.frame(x,z,angle)
-  m.post(0,-1,0,.75,24,0x688393,.43)
-  m.box(0,23,0,9.6,.22,2,0x445968)
-  m.box(0,25.12,0,9.4,4.48,.53,0x384e63)
-  m.box(0,27.4,0,9.56,.15,.78,CREAM)
-  for(const dx of [-4,-2,0,2,4]) m.box(dx,25.12,-.32,.12,4.48,.14,0x6b8b9a)
-  for(let row=0;row<4;row++) for(let col=0;col<9;col++){
-    const px=(col-4)*1.02, py=23.64+row
-    lamps.face(0xfff9db,[px-.41,py-.4,.29],[px+.41,py-.4,.29],[px+.41,py+.4,.29],[px-.41,py+.4,.29])
+  for(const part of [m,lamps,glows]) part.frame(x,z,angle)
+  const h = z<-80 ? 21.33 : 29.3
+  m.post(0,-1,0,.7,h+1,0x536272,.365)
+  m.box(0,h,0,10.9,.24,2,0x445666)
+  m.box(0,h+2.18,0,10.8,4.14,.44,0x273542)
+  m.box(0,h+4.26,0,10.96,.14,.58,0x92a1a8)
+  for (const dx of [-5.32,-2.64,0,2.64,5.32]) m.panel(dx,h+2.17,.26,.074,4.14,0x65707b)
+  for(let row=0;row<4;row++) for(let col=0;col<12;col++) {
+    const px=(col-5.5)*.88, py=h+.669+row*.986
+    m.panel(px,py,.342,.76,.85,0x566779)
+    lamps.face(0xfff9ed,[px-.31,py-.35,.407],[px+.31,py-.35,.407],[px+.31,py+.35,.407],[px-.31,py+.35,.407])
   }
+  glows.place(0,h-6.1,.73,24,16.5,0,1,1)
   for(const side of [-1,1]) {
-    m.face(0x657988,[0,18,0],[side*4.5,23,0],[side*4.09,23,0],[0,18.69,0])
+    for (let k=0;k<3;k++) {
+      const bx=side*(2.2+1.49*k), y=h-4.2+1.5*k
+      m.face(0x596b78,[0,y,0],[bx,h,0],[bx-side*.24,h,0],[0,y+.25,0])
+    }
+    for (let i=0;i<5;i++) m.box(5.21*side,h+.66+i*.836,-.491,.14,.1,.62,0x617689)
   }
 }
 
-function videoboard(group,m) {
-  m.frame(0,-109)
-  for (const x of [-10,10]) m.box(x,4,0,1.05,11,1.3,NAVY)
-  m.box(0,13.58,0,28,11.73,1.08,NAVY)
-  m.box(0,19.49,0,28.2,.26,1.45,GOLD)
-  m.box(0,7.74,0,28.4,.36,1.45,0x15898d)
-  for(const x of [-12,0,12]) pennant(m,x,19.6,0,x===0?GOLD:x>0?ORANGE:BLUE)
-  const map=texture(1024,416,()=>{})
-  const ctx=map.image.getContext('2d')
-  sign(group,map,27,10.98,0,13.55,-108.43)
-  let last
-  group.userData.setScore=(home=0,away=0,inning=1)=>{
-    const key=[home,away,inning].join('/')
-    if(key===last) return
-    last=key
-    ctx.fillStyle='#102e45'
-    ctx.fillRect(0,0,1024,416)
-    ctx.fillStyle='#116ba8'
-    ctx.fillRect(0,0,405,416)
-    ctx.fillStyle='#da5030'
-    ctx.fillRect(619,0,405,416)
-    ctx.fillStyle='#ffcb42'
-    ctx.beginPath()
-    ctx.arc(512,133,74,PI,2*PI)
-    ctx.fill()
-    for(let y=142;y<181;y+=14) ctx.fillRect(438,y,148,8)
-    ctx.textAlign='center'
-    ctx.fillStyle='#fff4d4'
-    ctx.font='bold 55px Arial, sans-serif'
-    ctx.fillText('INN',512,257)
-    ctx.font='900 106px Arial, sans-serif'
-    ctx.fillText(inning,512,366,184)
-    ctx.font='italic 900 79px Arial, sans-serif'
-    ctx.fillText('HARBOR',203,109,360)
-    ctx.fillText('SOLAR',821,109,360)
-    ctx.font='900 242px Arial, sans-serif'
-    ctx.fillText(home,202,349,344)
-    ctx.fillText(away,822,349,344)
-    ctx.fillStyle='rgba(3,28,58,.12)'
-    for(let i=0;i<416;i+=5) ctx.fillRect(0,i,1024,1)
-    map.needsUpdate=true
+function videoboard(group,m,lights) {
+  m.frame(0,-111.83)
+  const width=27.2, cy=15.05
+  for(const x of [-10,10]) {
+    m.box(x,4.04,0,1.16,9.59,1.49,0x243746)
+    for(let y=1;y<=8;y+=2) m.box(x,y,0,1.36,.21,1.94,0x506172)
   }
-  group.userData.setScore()
+  m.box(0,cy,0,width+1.3,12.29,1.1,0x142431)
+  for(const side of [-1,1]){
+    m.box(0,cy+6.15*side,0,width+1.54,.182,1.57,0x657682)
+    m.box(0,cy+6*side,.707,width+.91,.055,.06,0x95a7ab)
+    m.box(14*side,cy,.603,.23,12,.24,0x374854)
+    for(let y=9.55;y<20.91;y+=.43)m.panel(14.47*side,y,.24,.67,.04,0x253744)
+  }
+  m.box(0,21.29,-.12,width+1.06,.14,1.6,0x6b7988)
+  for (const x of [-11.5,0,11.5]) pennant(m,x,21.31,0,x===0?GOLD:x>0?ORANGE:BLUE)
+  lights.display=sign(group,boardDisplay(group),width,width/2.4,0,cy,-111.035).material
+}
+
+function setLighting(group,lights) {
+  const presets = {
+    day:    [0xffffff,0xe4edf3,.17,.44,0,.96],
+    sunset: [0xf1cbb3,0xe0bda1,.84,1.39,.26,1.04],
+    night:  [0x979fbc,0xacbdd5,1.87,3.6,.56,1.18],
+  }
+  group.userData.setTime = (mode='day')=>{
+    const [crowd,ads,trim,power,glow,board]=presets[mode]||presets.day
+    lights.water.color.set(({day:0xb9eaf2,sunset:0xffbd8d,night:0x304779})[mode] || 0xffffff)
+    lights.windows.color.setScalar(trim*.89)
+    lights.crowd.color.set(crowd)
+    lights.ads.color.set(ads)
+    lights.trim.color.setScalar(trim)
+    lights.lamps.color.setScalar(power)
+    lights.bloom.opacity=glow
+    lights.bloom.visible=glow>0
+    lights.display.color.setScalar(board)
+  }
+  group.userData.setTime('day')
 }
 
 function palm(m,x,z,h,rand) {
   m.frame(x,z,rand()*PI)
-  m.post(0,-1,0,.28,h+1,0x945e3c,.15,6)
-  for(let i=0;i<9;i++) {
-    const t=2*i*PI/9
-    const len=h*(.33+.16*rand())
-    const rise=rand()*1.9
-    const leaf=(r,y,w)=>[len*r*cos(t)-w*sin(t),h+y,len*r*sin(t)+w*cos(t)]
-    const root=[0,h,0]
-    const tip=leaf(1,rise-1.74,0)
-    const mid=leaf(.5,rise,0)
-    for(const side of [-1,1]) {
-      const edge=leaf(.5,rise-.37,side*len*.15)
-      const color=side>0 ? 0x46a85d : 0x217959
-      m.face(color,root,mid,edge)
-      m.face(color,edge,mid,tip)
+  m.post(0,-1,0,.195,h+1,0x745439,.12,6)
+  m.post(0,h-.81,0,.205,.82,0x60472f,.353,6)
+  for(let i=0;i<15;i++) {
+    const t = i*2.4
+    const len = h*(.238+.139*rand()) * (i<5 ? .76 : 1)
+    const rise = .58 + rand()*1.52 + (i<5 ? .95 : 0)
+    const fall = (i<5?1.3:2.7)+rand()*1.87
+    const point = (r,w=0) => {
+      const y = h + rise*3*r - (fall+rise)*r*r - Math.abs(w)*.27
+      return [len*r*cos(t)-w*sin(t),y,len*r*sin(t)+w*cos(t)]
+    }
+    const hue = [0x5c834c,0x405f39,0x426443,0x395b34,0x2a5539][i%5]
+    for(let j=1;j<=6;j++) {
+      const u = j/6, p=u-1/6
+      const w=sin(PI*u)*.47,v=sin(PI*p)*.47
+      m.face(hue,point(p,-v),point(u,-w),point(u,w),point(p,v))
+      if(j>1 && j<6) for(const s of [-1,1]) {
+        m.face(hue,point(p,s*v*.88),point(u,s*w*.87),point(u+.076,s*w*1.44))
+      }
     }
   }
 }
 
 function island(m,x,z,r,h,color) {
   m.frame(x,z)
-  // Broad, broken slopes and a narrower, off-centre summit.
-  for(let i=0;i<12;i++) {
-    const point=(j,scale,y)=>[cos(j*PI/6)*r*scale,y,sin(j*PI/6)*r*.72*scale]
-    const shoulder=j=>point(j,.55+.09*sin(j*PI/2),h*(.45+.17*cos(j*2*PI/3)))
-    m.face(color,point(i,1,-2),point(i+1,1,-2),shoulder(i+1),shoulder(i))
-    m.face(color,shoulder(i),shoulder(i+1),[r*.12,h,0])
+  // Several overlapping tapered ridges break up the silhouettes beyond the port.
+  const summit = .14*r*sin(x)
+  let last
+  for (let i=0;i<=30;i++){
+    const t=i*2*PI/30, w=cos(7*t+x)+.67*sin(4*t-z)+.38*cos(9*t+x)
+    const tiers = [
+      [cos(t)*r,-2,r*.72*sin(t)],
+      [cos(t)*r*.61,h*(.44+.066*w),r*.53*sin(t)],
+      [cos(t)*r*.36+summit,h*(.77+.083*w),r*.34*sin(t)],
+      [summit,h,0],
+    ]
+    if(last) for(let j=0;j<3;j++)m.face(color,last[j],tiers[j],tiers[j+1],last[j+1])
+    last=tiers
   }
 }
 
-function lighthouse(m,x,z) {
+function lighthouse(m,windows,x,z) {
   m.frame(x,z)
-  m.post(0,-2,0,11,3,0xc5a87e,9)
-  m.post(0,1,0,3,8,0xfff8df,2.42,12)
-  m.post(0,9,0,2.42,5,0xef5431,2.06,12)
-  m.post(0,14,0,2.06,3,0xfff8df,1.84,12)
-  m.post(0,17,0,2.84,.55,NAVY)
-  m.post(0,17.55,0,1.46,2.7,0xffd363)
-  m.post(0,20.25,0,2.13,2.32,0xf05236,0)
-  for(let i=0;i<8;i++) {
-    m.box(1.4*sin(i*PI/4),19,1.4*cos(i*PI/4),.21,3,.21,NAVY)
-    m.box(2.65*sin(i*PI/4),18,2.65*cos(i*PI/4),.1,1.2,.1,NAVY)
+  windows.frame(x,z)
+  m.post(0,-2,0,11,3,0x858077,9,16)
+  m.post(0,.7,0,9.7,.55,0x677343,9.4,20)
+  m.post(0,1,0,3,8,0xece2cf,2.42,16)
+  m.post(0,9,0,2.42,5,0xc14832,2.06,16)
+  m.post(0,14,0,2.06,3,0xe9e1d4,1.84,16)
+  m.post(0,16.35,0,1.84,.81,0xddd4c3,2.8,16)
+  m.post(0,17,0,2.84,.43,NAVY)
+  windows.post(0,17.4,0,1.46,2.72,0xffd889)
+  m.post(0,20.1,0,2.13,.247,NAVY)
+  m.post(0,20.3,0,2.13,2.32,0xb94430,0,14)
+  for(let i=0;i<12;i++) {
+    const a = i*PI/6, b = a+PI/6
+    m.box(1.4*sin(a),18.8,1.4*cos(a),.124,2.8,.124,NAVY)
+    m.box(2.65*sin(a),18,2.65*cos(a),.077,1.2,.077,NAVY)
+    for (const y of [18.02,18.59])m.face(NAVY,[2.65*sin(a),y,2.65*cos(a)],[2.65*sin(b),y,2.65*cos(b)],
+      [2.65*sin(b),y+.096,2.65*cos(b)],[2.65*sin(a),y+.096,2.65*cos(a)])
   }
   for(let y=5;y<16;y+=5) m.box(0,y,3.1-y*.072,.68,1.25,.16,NAVY)
   m.box(0,23,0,.12,2.5,.12,NAVY)
+  windows.box(0,24.3,0,.181,.187,.181,0xff4d24)
   m.box(5,2.7,1,5,3.4,4.4,CREAM)
-  m.box(5,4.5,1,5.4,.5,4.9,ORANGE)
+  m.box(5,4.5,1,5.4,.5,4.9,0xa04632)
 }
 
 function sailboat(m,x,z,s) {
@@ -499,75 +540,92 @@ function sailboat(m,x,z,s) {
   m.face(0xfdd75a,[-.32*s,y+6*s,0],[-.32*s,y+s,0],[-2.9*s,y+s,0])
 }
 
-function harbor(group,rand) {
-  const land=new Scenery(), sea=new Scenery()
-  const water=new THREE.Mesh(new THREE.PlaneGeometry(1000,1000),new THREE.MeshBasicMaterial({color:0x26bac9}))
+function harbor(group,rand,lights) {
+  const land = new Scenery(), windows = new Scenery()
+  const swells = texture(512,512,c=>{
+    c.fillStyle='#6894a5'
+    c.fillRect(0,0,512,512)
+    for(let k=0;k<23500;k++){
+      const x=rand()*512, y=rand()*512
+      c.fillStyle=k%4===0?'#e3fcff41':'#264d682f'
+      c.fillRect(x,y,1+rand()*19,.4+rand()*1.8)
+    }
+  })
+  swells.wrapS=swells.wrapT=THREE.RepeatWrapping
+  swells.repeat.set(13.1,21.3)
+  lights.water=new THREE.MeshBasicMaterial({map:swells})
+  const water=new THREE.Mesh(new THREE.PlaneGeometry(1000,1000),lights.water)
   water.rotation.x=-PI/2
   water.position.y=-1.2
   water.name='Pacific Ocean'
   group.add(water)
-  for(let i=0;i<1100;i++) {
-    const x=(rand()-.5)*550,z=30-rand()*360
-    const w=rand()*6+.8,d=.14+rand()*.69
-    sea.face(rand()<.32?0xa7efe5:0x56d5d6,[x,-1.16,z],[x+w,-1.16,z],[x+w+1,-1.16,z+d],[x+1,-1.16,z+d])
-  }
-  sea.finish(group,'Sea glints',false,true)
   // A narrow strip of beach and a breakwater beneath the stands.
-  land.post(0,-1.35,-37,104,1.02,0xf8d489,99,42)
-  land.post(0,-.35,-37,92,.25,0x69a765,91,42)
-  for(let i=0;i<20;i++) {
-    const x=(i-9.5)*31
-    island(land,x,-330-rand()*26,38+rand()*55,12+rand()*38,0x43858e)
+  land.post(0,-1.35,-37,104,1.02,0xaa916c,99,42)
+  land.post(0,-.35,-37,92,.25,0x5e7c45,91,42)
+  for(let i=0;i<16;i++) {
+    const x=(i-7.5)*35
+    island(land,x,-258-rand()*38,38+rand()*55,10+rand()*21,0x455668)
   }
   for(const side of [-1,1]) {
-    for(let i=0;i<9;i++) {
-      const x=side*(92+rand()*155)
-      island(land,x,-242+rand()*110,42+rand()*40,12+rand()*22,0x38897c)
+    for(let i=0;i<8;i++) {
+      const x=side*(105+rand()*140)
+      island(land,x,-284+rand()*89,34+rand()*48,12+rand()*17,0x385864)
     }
     for(let i=0;i<5;i++) {
-      island(land,side*(170+rand()*50),i*59-118,65,15+rand()*25,0x2a967e)
+      island(land,side*(198+rand()*50),i*59-118,68,15+rand()*25,0x335962)
     }
   }
-  // Port skyline with a two-legged tower and container cranes.
+  // Glass-fronted port towers catch the last light above the crane gantries.
   land.frame(-117,-170)
-  land.box(0,0,0,116,3,31,0x477984)
+  windows.frame(-117,-170)
+  land.box(0,0,0,116,3,31,0x415765)
   for(let i=0;i<25;i++) {
     const x=i*4.3-54, z=rand()*20-10, h=5+rand()*15, w=5+rand()*4
-    const color=[0xb1d2d3,0x80afbc,0x8bb3ba,0xf5dfb6][i%4]
+    const color=[0x8b9fa9,0x6c8596,0x748d9e,0xc4b497][i%4]
     land.box(x,h/2,z,w,h,w,color)
-    for(let y=3;y<h-1;y+=1.8) land.box(x,y,z+w/2,w*.79,.61,.12,0x52829c)
+    land.box(x,h+.41,z,w*.67,.85,w*.63,0x566979)
+    for(let y=3;y<h-1;y+=1.8) {
+      land.panel(x,y,z+w/2+.066,w*.81,.68,0x344c66)
+      for(let k=0;k<4;k++) if(rand()<.38) windows.panel(x+(k-1.5)*w*.21,y,z+w/2+.17,.86,.49,k%2?0xffbd78:0xcaddff)
+    }
   }
   for(const side of [-1,1]) {
-    land.box(-10+side*5,14,4,7,29,11,0x236a7c)
-    land.box(-10+side*5,27,4,7.5,.56,11.45,0x81bbc0)
+    land.box(-10+side*5,14,4,7,29,11,0x3d5769)
+    land.box(-10+side*5,27,4,7.5,.56,11.45,0x838d9c)
   }
-  land.box(-10,34,4,9,23,11,0x247588)
-  land.box(-10,46,4,6,2.8,8,0x236073)
+  land.box(-10,34,4,9,23,11,0x335068)
+  land.box(-10,46,4,6,2.8,8,0x385976)
   land.box(-10,50,4,.42,8,.42,CREAM)
   for(let y=8;y<45;y+=2.1) {
-    land.box(-10,y,9.55,y<23?16:8,.23,.15,0x6aaab9)
+    land.panel(-10,y,9.616,y<23?16:8,.23,0x648292)
+    if(rand()<.42) windows.panel(-10,y+.61,9.67,7.8,.36,0xf6bf75)
   }
   for(let k=0;k<2;k++) {
-    const x=34+k*19
-    const h=27-k*6
-    land.box(x,h/2,11,1.55,h,1.7,0xdb4f2a)
-    land.box(x+6,h-8,11,29,1.21,1.8,0xeb6846)
-    land.box(x-5,h-6.5,11,5,2.28,2,CREAM)
-    land.face(0x9c4a37,[x,h,11],[x+19,h-8,11],[x+18,h-8,11],[x,h-.47,11])
-    land.box(x+15,h-11,11,.18,6,.18,NAVY)
-    land.box(x+15,h-15,11,3.98,2.35,2.23,0xcf5946)
-  }
-  lighthouse(land,53,-153)
-  for(const boat of [[-23,-167,1.6],[25,-188,1.25],[78,-137,.91],[-39,-254,2.1],[95,-61,1.4]]) sailboat(land,...boat)
-  for(const side of [-1,1]) {
-    for(let i=0;i<12;i++) {
-      const t=side*(.24+i*.051+rand()*.032)
-      const radius=109+rand()*5
-      palm(land,sin(t)*radius,-cos(t)*radius,9+rand()*7,rand)
+    const x=33+k*17, h=25-k*5, steel=0xb34a2d
+    for(const s of [-1,1]) {
+      land.box(x+s*2.5,h/2-4,11,.79,h-8,1.2,steel)
+      land.face(steel,[x,h,11],[x+s*2.6,h-8,11],[x+s*2.11,h-8,11],[x,h-.81,11])
     }
-    for(let i=0;i<8;i++) palm(land,side*(84+rand()*4),-56+i*8,10+rand()*9,rand)
+    land.box(x+4.82,h-8,11,27,1.1,1.8,steel)
+    land.box(x-5,h-6.5,11,5,2.28,2,CREAM)
+    for (const a of [9,17.15,-7.4])land.face(0x3f4242,[x,h,11],[x+a,h-8,11],[x+a-.34,h-8,11],[x,h-.11,11])
+    land.box(x+13,h-11,11,.18,6,.18,NAVY)
+    land.box(x+13,h-15,11,3.98,2.35,2.23,0xac472b)
+    windows.box(x,h+.15,11,.33,.35,.33,0xff2a12)
+  }
+  lighthouse(land,windows,42,-142)
+  for(const boat of [[-39,-189,1.27],[30,-209,1.25],[78,-137,.91],[-51,-254,1.42],[95,-61,1.4]]) sailboat(land,...boat)
+  for(const side of [-1,1]) {
+    for(let i=0;i<9;i++) {
+      const t=side*(.178+i*.042+rand()*.022)
+      if (side>0 && t>.24 && t<.342) continue
+      const radius=116+rand()*5
+      palm(land,sin(t)*radius,-cos(t)*radius,9+rand()*6,rand)
+    }
+    for(let i=0;i<6;i++) palm(land,side*(84+rand()*4),-55+i*8,12+rand()*8,rand)
   }
   land.finish(group,'Sunport harbor')
+  lights.windows=windows.finish(group,'Lighthouse and port windows',false,true).material
 }
 
 export function buildStadium(scene) {
@@ -576,18 +634,30 @@ export function buildStadium(scene) {
   const park=new THREE.Group()
   park.name='Sunport Park'
   const outline=boundary()
-  ground(park,outline)
-  stands(park,outline,rand)
-  const m=new Scenery(), lamps=new Scenery()
-  videoboard(park,m)
+  ground(park,outline,rand)
+  const lights={}
+  stands(park,outline,rand,lights)
+  const m=new Scenery(), lamps=new Scenery(), glows=new Cards()
+  videoboard(park,m,lights)
   for(const side of [-1,1]) {
-    floodlights(m,lamps,side*49,-101)
-    floodlights(m,lamps,side*74,-38)
-    floodlights(m,lamps,side*43,23)
+    floodlights(m,lamps,glows,side*47,-106)
+    floodlights(m,lamps,glows,side*86,-38)
+    floodlights(m,lamps,glows,side*43,23)
   }
-  lamps.finish(park,'Floodlight panels',false,true)
-  m.finish(park,'Scoreboard and floodlights',true)
-  harbor(park,rand)
+  const halo=texture(128,128,c=>{
+    const g=c.createRadialGradient(64,64,1,64,64,64)
+    g.addColorStop(0,'#fffddb')
+    g.addColorStop(.38,'#b8d9ffa0')
+    g.addColorStop(.97,'#a1c3f700')
+    c.fillStyle=g
+    c.fillRect(0,0,128,128)
+  })
+  lights.bloom = glows.batch(park,'Floodlight halos',halo)
+  Object.assign(lights.bloom,{transparent:true,depthWrite:false,blending:THREE.AdditiveBlending,forceSinglePass:true})
+  lights.lamps=lamps.finish(park,'Floodlight panels',false,true).material
+  m.finish(park,'Scoreboard and floodlights')
+  harbor(park,rand,lights)
+  setLighting(park,lights)
   scene.add(park)
   return park
 }

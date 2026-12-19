@@ -1,7 +1,8 @@
 import * as field from './ballpark.js';
-import {installGame, paint,reset,playSound} from './match.js';
+import {cancelInput,installGame, paint,reset,playSound} from './match.js';
 const $=s=>document.querySelector(s),all=s=>[...document.querySelectorAll(s)];
 const icons={
+ moon:'M20 14A9 9 0 0 1 10 3a9 9 0 1 0 10 11Z',
  sound:'M11 4 5 9H2v6h3l6 5z M15 8q4 4 0 8 M18 5q7 7 0 14',
  off:'M11 4 5 9H2v6h3l6 5z M16 9l6 6m0-6-6 6',
  help:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0 M9 9a3 3 0 1 1 4 2.82q-1 .35-1 2 M12 17h.01',
@@ -32,14 +33,68 @@ function send(m){
   else say('連線中，請稍候');
 }
 const show=(k,title,body)=>{
+  cancelInput();
   $('#content').innerHTML='<div class="eyebrow">'+k+'</div><h2>'+title+'</h2>'+body;
   if(!modal.open)modal.showModal();
 };
 $('.close').onclick=()=>modal.close();
 modal.addEventListener('click',e=>{if(e.target===modal)modal.close()});
+const periods={day:'日場',sunset:'夕照',night:'夜場'};
+const settings={high:'高畫質',lite:'流暢'};
+const timeLabel={day:'日場　・　晴朗',sunset:'夕照　・　日落',night:'夜場　・　燈光'};
+function refreshControls(){
+  $('#weather').textContent=timeLabel[field.timeOfDay];
+  $('#location span[data-icon]').innerHTML=field.timeOfDay==='night'?icon('moon'):icon('sun');
+  for(const el of all('[data-time],[data-quality]')){
+    const current=el.dataset.time?el.dataset.time===field.timeOfDay:el.dataset.quality===field.quality;
+    el.classList.toggle('on',current);
+    el.setAttribute('aria-pressed',String(current));
+  }
+  document.documentElement.dataset.period=field.timeOfDay;
+}
+function changeView(time,quality){
+  field.setVisuals(time,quality);
+  refreshControls();
+}
+$('#weather').onclick=()=>{
+  const times=Object.keys(periods);
+  changeView(times[(times.indexOf(field.timeOfDay)+1)%times.length],field.quality);
+};
+$('#visuals').onclick=()=>{
+  const choices=(type,map)=>'<div class="choices">'+Object.entries(map).map(([id,name])=>
+    '<button data-'+type+'="'+id+'">'+name+'</button>').join('')+'</div>';
+  show('BROADCAST  /  DISPLAY','畫面設定',
+    '<h3>球場時段</h3>'+choices('time',periods)+
+    '<h3>畫質</h3>'+choices('quality',settings)+
+    '<p>高畫質提供即時陰影。流暢模式降低解析度並保留球路和落點提示。</p>'+
+    '<p>設定會儲存在此瀏覽器，僅影響你的畫面。'+(snapshot?'比賽仍在進行。':'')+'</p>');
+  refreshControls();
+  for(const el of all('[data-time],[data-quality]'))el.onclick=()=>changeView(el.dataset.time||field.timeOfDay,el.dataset.quality||field.quality);
+};
+refreshControls();
+
+const statNumber=n=>Number.isFinite(n)?n:0;
+const metrics=items=>'<div class="metrics">'+items.map(([n,label])=>'<div><b>'+statNumber(n)+'</b>'+label+'</div>').join('')+'</div>';
+const matchStats=st=>metrics([[st.ab,'打數'],[st.h,'安打'],[st.rbi,'打點'],[st.r,'得分'],[st.putouts,'刺殺'],[st.assists,'助殺']]);
+$('#identity').onclick=()=>{
+  if(!snapshot)return;
+  const st=snapshot.stats[id];
+  const traits=snapshot.traits;
+  const features=traits?'<h3>球員能力</h3>'+metrics([[traits.run,'跑壘 m/s'],[traits.field,'守備 m/s'],[traits.reach,'接球半徑 m']])+
+    '<p>按住接球鍵時可擴大接球範圍。打擊力道越高，瞄準容許誤差越小。</p>':'';
+  show('PLAYER  /  '+pos,'本場表現',matchStats(st)+features+'<p>比賽仍在進行。</p>');
+};
+$('#retry').onclick=()=>location.reload();
+function loadFailure(text){
+  $('#load').hidden=false;
+  $('#load b').textContent=text;
+  $('#retry').hidden=false;
+}
+$('#scene').addEventListener('webglcontextlost',()=>loadFailure('顯示裝置中斷，請重新載入球場'));
+
 $('#how').onclick=()=>show('HOW TO PLAY','比賽指南',`
 <h3>選一個守位，帶隊上場</h3><p>烈日橘隊先攻，港灣藍隊先守。單人可直接開打，或建立房間分享房號。每隊最多 9 人。每半局 3 出局換邊。</p>
-<h3>守備　WASD 或方向鍵</h3><p>朝落點橘圈移動，按住空白鍵擴大接球範圍。持球時按 1、2、3、4 傳向各壘或本壘。按 V 切換全場視角，手機用左側搖桿。</p>
+<h3>守備　WASD 或方向鍵</h3><p>朝落點橘圈移動，按住空白鍵擴大接球範圍。持球時按 1、2、3、4 傳向各壘或本壘。按 V 切換全場視角，點球員名牌看本場數據，手機用左側搖桿。</p>
 <h3>打擊　瞄準 ＋ 空白鍵</h3><p>移動滑鼠或觸碰九宮格瞄準。等下方指針進入黃色區域，點擊畫面、按空白鍵或按揮棒。力道越大，命中範圍越小。</p>
 <h3>跑壘　W 進壘，S 退壘</h3><p>打出球會自動起跑。可主動多跑一壘或退回，接近壘包時用空白鍵滑壘。輪到你再打時，由 AI 接替壘上的跑者。</p>
 <h3>投球　選球種和位置</h3><p>選擇球種，調整力道，瞄準後按空白鍵或投球鈕。超時由 AI 代投。按 Enter 傳送訊息。</p>
@@ -60,7 +115,10 @@ function renderSeats(){
   $('#people').textContent=busy?'連線中…':room?r.length+' / 18 人':'單人練賽';
   $('#people').classList.remove('off');
   $('#short').textContent=pos;$('#posName').textContent=names[pos][0];$('#english').textContent=names[pos][1];
-  all('[data-team]').forEach(el=>el.classList.toggle('on',+el.dataset.team===team));
+  all('[data-team]').forEach(el=>{
+    const active=+el.dataset.team===team;
+    el.classList.toggle('on',active);el.setAttribute('aria-pressed',String(active));
+  });
   const host=room?.host===id;
   $('#setup').hidden=!!room&&!host;
   $('#roomInfo').hidden=!room;
@@ -85,9 +143,12 @@ all('[data-team]').forEach(el=>el.onclick=()=>{
   const available=[pos,...labels].find(k=>!room?.players.some(p=>p.team===t&&p.id!==id&&p.pos===k));
   if(available)pick(t,available);else say('這一隊已滿');
 });
+all('[data-inn]').forEach(el=>el.setAttribute('aria-pressed',String(+el.dataset.inn===innings)));
 all('[data-inn]').forEach(el=>el.onclick=()=>{
   innings=+el.dataset.inn;
-  all('[data-inn]').forEach(e=>e.classList.toggle('on',el===e));
+  all('[data-inn]').forEach(e=>{
+    e.classList.toggle('on',el===e);e.setAttribute('aria-pressed',String(el===e));
+  });
 });
 nickname.onchange=()=>{localStorage.setItem('sunportName',playerName());if(room)pick(team,pos)};
 function pending(value){
@@ -165,14 +226,14 @@ function finish(g){
   const count=v=>Number.isFinite(v)?v:0;
   const result=g.score[team]===g.score[1-team]?'平手':g.score[team]>g.score[1-team]?'你贏了！':'惜敗';
   show('FINAL  /  '+count(g.innings)+' INNINGS',result,'<h3>烈日　'+count(g.score[0])+'　：　'+count(g.score[1])+'　港灣</h3>'+
-    '<p>個人　'+count(st.ab)+' 打數　'+count(st.h)+' 安打　'+count(st.rbi)+' 打點<br>'+count(st.r)+' 得分　'+count(st.putouts)+' 刺殺　'+count(st.assists)+' 助殺</p>'+
+    matchStats(st)+
     (host?'<button class="primary" id="replay">再打一場</button>':'<p>等待房主決定下一場</p>')+
     '<button id="home" class="link">回到選位</button>');
   if(host)$('#replay').onclick=()=>{modal.close();enter('start')};
   $('#home').onclick=()=>send({type:host&&!room.solo?'lobby':'leave'});
 }
 function back(){
-  modal.close();snapshot=null;reset();
+  modal.close();snapshot=null;reset();$('#toast').hidden=true;
   $('#lobby').hidden=false;$('#hud').hidden=$('#quit').hidden=true;
   renderSeats();field.frame(null);
 }
@@ -182,7 +243,7 @@ function handle(m){
     if(!ready){
       renderSeats();
       try{field.init(m.positions);ready=true}
-      catch(e){console.error(e);$('#load b').textContent='球場載入失敗，請確認 WebGL 2 已啟用';return;}
+      catch(e){console.error(e);loadFailure('球場載入失敗，請確認 WebGL 2 已啟用');return;}
       $('#load').hidden=true;
     }else renderSeats();
   }else if(m.type==='error'){
@@ -220,7 +281,7 @@ async function connect(){
       ws.onmessage=e=>handle(JSON.parse(e.data));
     }catch(e){
       console.error(e);
-      $('#load b').textContent='遊戲載入失敗，請重新整理';
+      loadFailure('遊戲載入失敗，請重新整理');
     }
     return;
   }

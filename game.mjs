@@ -13,7 +13,9 @@ const BOT_NAMES = [
   ['小林', '阿倫', '阿拓', '小海', '阿旭', '子維', '小光', '阿翔', '小晴'],
 ]
 const BASE_LENGTH = Math.hypot(19.4, 19.4)
-const RUN_SPEED = 7.7 / BASE_LENGTH
+// Shared display / simulation parameters. Both teams use the same rules.
+const traits = Object.freeze({run:7.7,field:9.4,reach:3.5})
+const RUN_SPEED = traits.run / BASE_LENGTH
 const WALL = 100
 const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n))
 const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y)
@@ -109,6 +111,7 @@ export class Game {
     }
     this.pitch = this.landing = this.throwBase = this.play = null
     this.delivery = null
+    this.contactReport = null
     this.swung = false
     this.holder = this.pitcher.id
     this.ball = at(START.P, 1.7)
@@ -242,6 +245,8 @@ export class Game {
       const miss = Math.hypot(swing.aim[0] - pitch.aim[0], swing.aim[1] - pitch.aim[1])
       const timing = (swing.at - 0.9) / 0.28
       const quality = 1 - Math.hypot(miss / (1.28 - swing.power * 0.6), timing)
+      // Publish the judgement only once the pitch has actually been resolved.
+      this.contactReport = {offset:Math.round((swing.at - .9)*pitch.duration*1000), quality:Math.round(quality*100)}
       if (quality > 0.1) return this.contact(quality, swing.power, timing)
       if (quality > -0.14) {
         this.strikes = Math.min(2, this.strikes + 1)
@@ -373,8 +378,8 @@ export class Game {
       p.glove = Math.max(c.gloveUntil, c.reachUntil) > this.time
       if (!p.bot) {
         if (c.movingUntil > this.time && (play || p.pos !== 'P')) {
-          p.x = clamp(p.x + c.vx * 9.4 * dt, -94, 94)
-          p.y = clamp(p.y + c.vy * 9.4 * dt, -8, 102)
+          p.x = clamp(p.x + c.vx * traits.field * dt, -94, 94)
+          p.y = clamp(p.y + c.vy * traits.field * dt, -8, 102)
         }
         continue
       }
@@ -423,7 +428,7 @@ export class Game {
     }
     if (play.time < 0.28 || this.ball.z > 2.5) return
     const fielders = this.defense.filter(p => {
-      const radius = p.glove ? 3.5 : p.bot ? 1.55 : 1.95
+      const radius = p.glove ? traits.reach : p.bot ? 1.55 : 1.95
       return this.ball.z < (p.glove ? 2.5 : 2.05) && distance(p, this.ball) <= radius
     })
     if (!fielders.length) return
@@ -600,6 +605,7 @@ export class Game {
       if (Number.isInteger(r.progress) && r.progress > 0 && r.progress < 4) bases[r.progress - 1] = r.id
     }
     return {
+      traits, contactReport: this.contactReport && {...this.contactReport},
       phase: this.phase, time: this.time, elapsed: this.elapsed, duration: this.duration,
       winding: this.phase === 'ready' && this.duration - this.elapsed <= 0.7,
       inning: this.inning, innings: this.innings, batting: this.batting, score: [...this.score],
