@@ -1,4 +1,5 @@
 import { Game, START, POS } from './game.mjs';
+import { listenTabs, connectTab } from './tab-link.js';
 
 const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const makeCode = () => Array.from(crypto.getRandomValues(new Uint8Array(5)), b => alphabet[b % 32]).join('');
@@ -12,7 +13,7 @@ const lost = '房主已離開或連線中斷，比賽已結束';
 // PeerJS brokers the connection. Only the host owns the simulation, roster
 // and chat routing. Guests never supply their own player ID.
 export function peerGameSocket() {
-  let peer, upstream, timeout, ticker, reconnect;
+  let peer, upstream, timeout, ticker, reconnect, closeTabs;
   let code, host, game, innings, joined = false;
   const members = new Map();
 
@@ -31,6 +32,8 @@ export function peerGameSocket() {
     peer = upstream = game = host = null;
     joined = false;
     members.clear();
+    closeTabs?.();
+    closeTabs = null;
     previous?.destroy();
   }
 
@@ -48,7 +51,7 @@ export function peerGameSocket() {
       try { m = JSON.parse(raw); } catch { return; }
       if (!m || typeof m.type !== 'string') return;
       if (m.type === 'leave') return exit();
-      if (!peer && (m.type === 'create' || m.type === 'join')) return begin(m);
+      if (!peer && !closeTabs && (m.type === 'create' || m.type === 'join')) return begin(m);
       if (!joined) return;
       if (host) handle(host, m);
       else send(upstream, m);
@@ -168,15 +171,13 @@ export function peerGameSocket() {
     });
   }
 
-  function join(current, m) {
+  function join(link, m) {
     let userId;
-    const link = current.connect(hostAddress(code), { reliable: true, serialization: 'json' });
     if (!link) return exit(unavailable);
     upstream = link;
     const dropped = () => { if (upstream === link) exit(joined ? lost : unavailable); };
     link.on('close', dropped);
     link.on('error', dropped);
-    link.on('open', () => send(link, { ...m, code }));
     link.on('data', data => {
       if (upstream !== link || !data || typeof data.type !== 'string') return;
       if (!joined && data.type === 'error') return exit(clean(data.text, 90) || unavailable);
@@ -194,6 +195,9 @@ export function peerGameSocket() {
       if (data.type === 'frame' && (!Array.isArray(data.s?.players) || !data.s.stats?.[userId])) return;
       emit(data);
     });
+    const request = () => send(link, { ...m, code });
+    if (link.open) request();
+    else link.on('open', request);
   }
 
   function begin(m, attempt = 0) {
@@ -201,14 +205,27 @@ export function peerGameSocket() {
     code = creating ? makeCode() : clean(m.code, 5).toUpperCase();
     if (!/^[A-Z2-9]{5}$/.test(code)) return exit('請輸入五碼房間代碼');
     innings = m.innings === 1 ? 1 : 3;
-    try { peer = new Peer(creating ? hostAddress(code) : 'sunport-guest-' + crypto.randomUUID()); }
+    timeout = setTimeout(() => exit('連線逾時，請確認房號或換個網路再試'), 18000);
+    if (creating) connectPeer(m, attempt);
+    else closeTabs = connectTab(code, link => join(link, m), () => connectPeer(m, attempt));
+  }
+
+  function connectPeer(m, attempt) {
+    if (socket.readyState !== 1) return;
+    const creating = m.type === 'create';
+    // The public TURN endpoints bundled with PeerJS have been retired.
+    const config = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+    try { peer = new Peer(creating ? hostAddress(code) : 'sunport-guest-' + crypto.randomUUID(), { config }); }
     catch { return exit(unavailable); }
     const current = peer;
-    timeout = setTimeout(() => exit('連線逾時，請確認房間代碼與網路後重試'), 15000);
     current.on('open', () => {
       if (current !== peer || joined) return;
-      if (creating) enter(null, m);
-      else join(current, m);
+      if (creating) {
+        enter(null, m);
+        closeTabs = listenTabs(code, accept);
+      } else {
+        join(current.connect(hostAddress(code), { reliable: true, serialization: 'json' }), m);
+      }
     });
     current.on('connection', link => {
       if (current === peer && host) accept(link);

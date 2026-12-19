@@ -43,7 +43,7 @@ $('#how').onclick=()=>show('HOW TO PLAY','比賽指南',`
 <h3>打擊　瞄準 ＋ 空白鍵</h3><p>移動滑鼠或觸碰九宮格瞄準。等下方指針進入黃色區域，點擊畫面、按空白鍵或按揮棒。力道越大，命中範圍越小。</p>
 <h3>跑壘　W 進壘，S 退壘</h3><p>打出球會自動起跑。可主動多跑一壘或退回，接近壘包時用空白鍵滑壘。輪到你再打時，由 AI 接替壘上的跑者。</p>
 <h3>投球　選球種和位置</h3><p>選擇球種，調整力道，瞄準後按空白鍵或投球鈕。超時由 AI 代投。按 Enter 傳送訊息。</p>
-${pages?'<h3>連線方式</h3><p>單人賽在本機運行，切到背景會暫停。多人房用 PeerJS 配對，再以 WebRTC 連線。請只與信任的朋友分享房號。房主須維持分頁開啟，離開後會結束該房間。</p>':''}`);
+${pages?'<h3>連線方式</h3><p>單人賽切到背景會暫停。多人房用 PeerJS 配對，同一瀏覽器可開兩個分頁測試。跨裝置使用 WebRTC 直連，若連線逾時可改用其他網路。請只與信任的朋友分享房號。房主請保持分頁開啟，離開後房間會關閉。</p>':''}`);
 $('#audio').onclick=()=>{sound=!sound;$('#audio').innerHTML=icon(sound?'sound':'off');say(sound?'音效開啟':'音效關閉')};
 document.addEventListener('click',e=>{if(sound&&e.target.closest('button'))playSound('tap')});
 function renderSeats(){
@@ -57,7 +57,7 @@ function renderSeats(){
     el.setAttribute('aria-pressed',String(p===pos));
     el.querySelector('span').textContent=occupant?occupant.name.slice(0,4):names[p][0];
   }
-  $('#people').textContent=room?r.length+' / 18 人':'單人練賽';
+  $('#people').textContent=busy?'連線中…':room?r.length+' / 18 人':'單人練賽';
   $('#people').classList.remove('off');
   $('#short').textContent=pos;$('#posName').textContent=names[pos][0];$('#english').textContent=names[pos][1];
   all('[data-team]').forEach(el=>el.classList.toggle('on',+el.dataset.team===team));
@@ -66,7 +66,7 @@ function renderSeats(){
   $('#roomInfo').hidden=!room;
   $('#multi').hidden=!!room;
   $('#roomKey').textContent=room?.code||'';
-  $('#start').disabled=!!room&&!host;
+  $('#start').disabled=busy||!!room&&!host;
   $('#start b').textContent=!room?'快速開打':host?'開始比賽':'等候房主開賽';
   $('#fill').innerHTML=icon('bot')+(room?(pages?'房主請保持分頁開啟，空位由 AI 補上':'分享房號邀請隊友，空位由 AI 補上'):'空缺守位由 AI 自動補上');
   field.choose(team,pos);
